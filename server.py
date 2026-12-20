@@ -47,11 +47,39 @@ import urllib.request
 YT_API_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
 
 
+_CACHE: dict = {}
+_CACHE_TTL = 3600  # 1 ghanta
+
+
 def _api(path: str, params: dict) -> dict:
+    import time as _time
+    import urllib.error
+    cache_key = path + "?" + urllib.parse.urlencode(sorted(params.items()))
+    hit = _CACHE.get(cache_key)
+    if hit and _time.time() - hit[0] < _CACHE_TTL:
+        return hit[1]
     params = dict(params, key=YT_API_KEY)
     url = f"https://www.googleapis.com/youtube/v3/{path}?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url, timeout=20) as r:
-        return _json.loads(r.read().decode())
+    last_err = None
+    for attempt in range(3):  # retry with backoff
+        try:
+            with urllib.request.urlopen(url, timeout=20) as r:
+                data = _json.loads(r.read().decode())
+            _CACHE[cache_key] = (_time.time(), data)
+            return data
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="ignore")
+            if "quotaExceeded" in body or "dailyLimitExceeded" in body:
+                raise RuntimeError("YouTube API ka aaj ka quota khatam ho gaya hai. "
+                                   "Kal subah reset hoga, tab dobara try karein.")
+            last_err = e
+            if e.code < 500:
+                break
+        except Exception as e:
+            last_err = e
+        _time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"YouTube API se data nahi aaya ({last_err}). "
+                       "Thodi der baad dobara try karein.")
 
 
 def _video_id(url: str) -> str:
@@ -95,11 +123,18 @@ def _api_video(url: str) -> dict | None:
     }
 
 
-def _api_search(query: str, count: int) -> list | None:
+def _api_search(query: str, count: int, din: int = 0, region: str = "IN", duration: str = "") -> list | None:
     if not YT_API_KEY:
         return None
-    data = _api("search", {"part": "snippet", "q": query, "type": "video",
-                           "maxResults": max(1, min(count, 20))})
+    import datetime as _dt
+    sp = {"part": "snippet", "q": query, "type": "video",
+          "maxResults": max(1, min(count, 20)), "regionCode": region or "IN"}
+    if din:
+        sp["publishedAfter"] = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=din)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        sp["order"] = "viewCount"
+    if duration in ("short", "medium", "long"):
+        sp["videoDuration"] = duration
+    data = _api("search", sp)
     out = []
     for it in data.get("items", []):
         vid = it.get("id", {}).get("videoId")
@@ -111,9 +146,17 @@ def _api_search(query: str, count: int) -> list | None:
                 views = int(v["items"][0]["statistics"].get("viewCount") or 0)
         except Exception:
             pass
+        import datetime as _dt2
+        pub = sn.get("publishedAt") or ""
+        vpd = None
+        try:
+            days = max(1, (_dt2.datetime.now(_dt2.timezone.utc) - _dt2.datetime.fromisoformat(pub.replace("Z", "+00:00"))).days)
+            vpd = round(views / days) if views else None
+        except Exception:
+            pass
         out.append({"title": sn.get("title"), "channel": sn.get("channelTitle"),
-                    "views": views, "duration": "?",
-                    "url": f"https://youtu.be/{vid}"})
+                    "views": views, "views_per_day": vpd, "published": pub[:10],
+                    "duration": "?", "url": f"https://youtu.be/{vid}"})
     return out
 
 
@@ -237,11 +280,11 @@ def channel_jankari(channel_url: str, video_count: int = 10) -> dict:
 
 
 @mcp.tool()
-def youtube_search(query: str, count: int = 10) -> list:
+def youtube_search(query: str, count: int = 10, din: int = 0, region: str = "IN", duration: str = "") -> list:
     """YouTube par topic search karke top videos: title, channel, views.
     Competitor research ke liye best."""
     try:
-        api = _api_search(query, count)
+        api = _api_search(query, count, din=din, region=region, duration=duration)
         if api is not None:
             return api
     except Exception:
@@ -263,50 +306,49 @@ def youtube_search(query: str, count: int = 10) -> list:
 
 @mcp.tool()
 def video_transcript(url: str, language: str = "hi") -> dict:
-    """Video me boli gayi baat text me (subtitles se). language: hi ya en.
-    Script samajhne, summary, Shorts banane ke liye."""
+    """Video me boli gayi baat text me, timestamps ke saath.
+    Language order: hi, en, auto-generated. PROXY_URL env se proxy support."""
+    vid = _video_id(url)
+    segments = []
+    used_lang = None
     try:
-        info = _extract(url)
-    except Exception as e:
-        return _err(e)
-    subs = {}
-    for src in (info.get("subtitles") or {}, info.get("automatic_captions") or {}):
-        for lang, tracks in src.items():
-            subs.setdefault(lang, tracks)
-    chosen = None
-    for cand in (language, f"{language}-IN", "hi", "en"):
-        if cand in subs:
-            chosen = cand
-            break
-    if not chosen:
-        return {"error": "Is video me subtitles nahi mile.",
-                "available_languages": list(subs.keys())[:10]}
-    track = next((t for t in subs[chosen] if t.get("ext") in ("json3", "srv3", "vtt")), subs[chosen][0])
-    import urllib.request, json as _json
-    try:
-        req = urllib.request.Request(track["url"], headers={"User-Agent": "Mozilla/5.0 Chrome/120"})
-        raw = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
-    except Exception as e:
-        return _err(e)
-    text = ""
-    if track.get("ext") == "json3":
+        from youtube_transcript_api import YouTubeTranscriptApi
+        proxy = os.environ.get("PROXY_URL", "").strip()
+        kwargs = {}
+        if proxy:
+            try:
+                from youtube_transcript_api.proxies import GenericProxyConfig
+                kwargs["proxy_config"] = GenericProxyConfig(http_url=proxy, https_url=proxy)
+            except Exception:
+                pass
+        api = YouTubeTranscriptApi(**kwargs)
         try:
-            data = _json.loads(raw)
-            parts = []
-            for ev in data.get("events", []):
-                for seg in ev.get("segs", []):
-                    if seg.get("utf8"):
-                        parts.append(seg["utf8"])
-            text = " ".join(parts)
+            fetched = api.fetch(vid, languages=[language, "hi", "en"])
         except Exception:
-            text = raw
-    else:
-        text = re.sub(r"<[^>]+>", " ", raw)
-        text = "\n".join(l for l in text.splitlines()
-                         if l.strip() and "-->" not in l and not l.strip().isdigit())
-    text = re.sub(r"\s+", " ", text).strip()
-    return {"title": info.get("title"), "language": chosen,
-            "transcript": text[:12000], "characters": len(text)}
+            fetched = api.fetch(vid)
+        used_lang = getattr(fetched, "language_code", language)
+        for sn in fetched:
+            segments.append({"start": round(sn.start, 1), "time": _fmt_duration(int(sn.start)),
+                             "text": sn.text})
+    except Exception:
+        segments = []
+    if not segments:
+        data = video_jankari(url)
+        desc = data.get("description") or ""
+        found = re.findall(r"(?m)^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—]?\s*(.+)$", desc)
+        if found:
+            return {"transcript_mila": False,
+                    "note": "Transcript nahi mila (bot-check ya captions band). Description ke chapters de raha hun.",
+                    "chapters": [{"time": t, "heading": h.strip()} for t, h in found],
+                    "summary": "Transcript nahi mila, chapters se video ka dhacha samajh lo."}
+        return {"error": "Transcript nahi mila. YouTube ne server ko roka ya captions band hain. "
+                         "PROXY_URL set karne se chal sakta hai, ya dusri video try karein."}
+    full = " ".join(seg["text"] for seg in segments)
+    words = full.split()
+    return {"language": used_lang, "segments": segments[:200],
+            "poora_text": full[:8000],
+            "chhota_summary": " ".join(words[:60]) + ("..." if len(words) > 60 else ""),
+            "summary": f"Transcript mil gaya ({used_lang}), {len(segments)} hisse. Timestamps ke saath upar hai."}
 
 
 @mcp.tool()
@@ -564,8 +606,39 @@ def video_deep_analysis(url: str) -> dict:
     overall = round((ta["score_100"] + da["score_100"] + ga["score_100"]) / 3)
     sabse_badi_kami = (ta["kami"] + da["kami"] + ga["kami"])[:1] or ["Koi badi kami nahi, packaging sahi hai"]
 
+    # --- v3 enhancements ---
+    lang = _detect_language(title + " " + (info.get("description") or "") + " " + " ".join(info.get("tags") or []))
+    fresh = None
+    try:
+        pub = _dt.datetime.strptime(info.get("upload_date") or "", "%Y%m%d").replace(tzinfo=_dt.timezone.utc)
+        hours = max(1, (_dt.datetime.now(_dt.timezone.utc) - pub).total_seconds() / 3600)
+        if hours <= 48:
+            fresh = {"note": "Video abhi bahut fresh hai, viral ka faisla jaldi hoga",
+                     "views_per_hour": round(views / hours)}
+    except Exception:
+        pass
+    title_reasons = []
+    title_reasons.append(f"Length {len(title)} akshar — " + ("sahi hai" if 30 <= len(title) <= 60 else "30-60 akshar best hota hai"))
+    title_reasons.append("Number hai — click badhta hai" if re.search(r"\d", title) else "Number nahi hai — number jodo")
+    title_reasons.append("Sawaal/curiosity hai" if ("?" in title or "!" in title) else "Curiosity wala ? ya ! nahi hai")
+    better_titles = seo_pack(title, language="english" if lang == "english" else "hinglish")["titles"][:3]
+    channel_avg = _channel_average(info.get("uploader") or "", url)
+    compare = None
+    if channel_avg and channel_avg["average_views"]:
+        ratio = round(views / channel_avg["average_views"], 2)
+        compare = {"channel_average_views": channel_avg["average_views"],
+                   "ye_video_average_se": f"{ratio}x",
+                   "matlab": "Average se achha chal raha hai" if ratio >= 1 else "Average se kam chal raha hai"}
+
     return {
+        "language_detected": lang,
+        "fresh_video": fresh,
+        "title_score_reasons": title_reasons,
+        "behtar_title_options": better_titles,
+        "channel_average_se_compare": compare,
+        "summary": f"Overall {overall}/100. Sabse badi kami: {sabse_badi_kami[0]}",
         "video": {"title": title, "channel": info.get("uploader"),
+
                   "views": views, "likes": likes, "like_ratio_percent": like_ratio,
                   "subscribers": subs, "views_per_subscriber": views_per_sub,
                   "duration": _fmt_duration(dur), "upload_date": info.get("upload_date")},
@@ -598,6 +671,231 @@ def apna_video_sudharo(url: str) -> dict:
             "naya_title_options": pack["titles"],
             "nayi_description": pack["description"],
             "naye_tags": pack["tags"], "hashtags": pack["hashtags"]}
+
+
+
+# ================= UPGRADE v3 (Claude feedback) =================
+import datetime as _dt
+
+
+def _detect_language(text: str) -> str:
+    t = text or ""
+    if re.search(r"[ऀ-ॿ]", t):
+        return "hindi"
+    hinglish = len(re.findall(r"\b(kya|kaise|kyun|hai|mein|aur|nahi|karo|bhai|wala|karke)\b", t.lower()))
+    return "hinglish" if hinglish >= 2 else "english"
+
+
+def _channel_average(channel_title: str, exclude_url: str = "") -> dict | None:
+    try:
+        results = _api_search(channel_title, 10) or []
+        views = [r["views"] for r in results if r.get("views") and exclude_url not in (r.get("url") or "")]
+        if views:
+            return {"average_views": round(sum(views) / len(views)), "videos_checked": len(views)}
+    except Exception:
+        pass
+    return None
+
+
+@mcp.tool()
+def health_check() -> dict:
+    """Batata hai kaunsa tool chal raha hai aur kaunsa nahi."""
+    checks = {}
+    checks["api_key"] = "hai" if YT_API_KEY else "NAHI hai — YOUTUBE_API_KEY env var set karein"
+    try:
+        d = video_jankari("https://youtu.be/dQw4w9WgXcQ")
+        checks["video_jankari/deep_analysis"] = "chal raha hai" if "error" not in d else d["error"]
+    except Exception as e:
+        checks["video_jankari/deep_analysis"] = f"band: {e}"
+    try:
+        r = youtube_search("ai hindi", 2)
+        checks["search/competitor"] = "chal raha hai" if r else "khali result"
+    except Exception as e:
+        checks["search/competitor"] = f"band: {e}"
+    checks["seo/title/shorts/thumbnail"] = "chal raha hai (API nahi chahiye)"
+    checks["transcript"] = "kabhi kabhi bot-check rok sakta hai; PROXY_URL set karne se behtar hoga"
+    return {"status": checks,
+            "summary": "Jo tool 'chal raha hai' hai wo pakka kaam karega. Transcript sabse kamzor hai."}
+
+
+@mcp.tool()
+def comments_analysis(url: str, count: int = 50) -> dict:
+    """Top comments se audience kya maang rahi hai, baar baar aane wale sawaal."""
+    if not YT_API_KEY:
+        return {"error": "API key nahi hai. YOUTUBE_API_KEY set karein."}
+    vid = _video_id(url)
+    try:
+        data = _api("commentThreads", {"part": "snippet", "videoId": vid,
+                                        "maxResults": max(1, min(count, 100)), "order": "relevance"})
+    except Exception as e:
+        return {"error": f"Comments nahi aaye: {e}. Ho sakta hai comments band hon."}
+    comments = []
+    for it in data.get("items", []):
+        sn = it["snippet"]["topLevelComment"]["snippet"]
+        comments.append({"text": sn.get("textDisplay", "")[:300], "likes": sn.get("likeCount", 0)})
+    if not comments:
+        return {"error": "Is video par comments nahi mile (band ho sakte hain)."}
+    questions = [c for c in comments if "?" in c["text"]][:10]
+    words = {}
+    for c in comments:
+        for w in re.findall(r"[a-zA-Zऀ-ॿ]{4,}", c["text"].lower()):
+            words[w] = words.get(w, 0) + 1
+    top_words = sorted(words.items(), key=lambda x: -x[1])[:12]
+    return {"total_comments_checked": len(comments),
+            "top_comments": sorted(comments, key=lambda c: -c["likes"])[:10],
+            "baar_baar_sawaal": questions,
+            "sabse_zyada_shabd": [{"shabd": w, "baar": n} for w, n in top_words],
+            "summary": f"{len(comments)} comments dekhe. Audience ke sawaal aur zyada bole gaye shabd upar hain — agli video inhi par banao."}
+
+
+@mcp.tool()
+def channel_audit(channel_url: str) -> dict:
+    """Channel ke last 20 videos ka pattern: best/worst, upload frequency, best din."""
+    data = channel_jankari(channel_url, 20)
+    if "error" in data:
+        return data
+    videos = [v for v in data.get("videos", []) if v.get("views") is not None]
+    if not videos:
+        return {"channel": data.get("channel"), "error": "Public videos nahi mile audit ke liye."}
+    best = max(videos, key=lambda v: v["views"])
+    worst = min(videos, key=lambda v: v["views"])
+    avg = round(sum(v["views"] for v in videos) / len(videos))
+    days = {}
+    dates = []
+    for v in videos:
+        try:
+            d = _dt.date.fromisoformat(v["published"])
+            dates.append(d)
+            name = ["Somvaar", "Mangalvaar", "Budhvaar", "Guruvaar", "Shukravaar", "Shanivaar", "Ravivaar"][d.weekday()]
+            days.setdefault(name, []).append(v["views"])
+        except Exception:
+            pass
+    best_day = max(days.items(), key=lambda kv: sum(kv[1]) / len(kv[1]))[0] if days else "?"
+    freq = None
+    if len(dates) >= 2:
+        span = (max(dates) - min(dates)).days or 1
+        freq = round(len(dates) / span * 7, 1)
+    return {"channel": data.get("channel"), "subscribers": data.get("subscribers"),
+            "videos_checked": len(videos), "average_views": avg,
+            "best_video": best, "worst_video": worst,
+            "upload_frequency_per_week": freq, "best_upload_din": best_day,
+            "summary": f"Average {avg} views. Best din {best_day} raha. Best video ke topic par aur banao."}
+
+
+@mcp.tool()
+def trending_topics(niche: str, din: int = 7) -> dict:
+    """Kisi niche me abhi kya chal raha hai (recent + zyada views)."""
+    results = youtube_search(niche, 15, din=din)
+    if not results:
+        return {"error": "Kuch nahi mila. Niche ka naam badal kar try karein."}
+    results = sorted(results, key=lambda r: -(r.get("views_per_day") or 0))
+    return {"niche": niche, "din": din, "trending": results[:10],
+            "summary": f"Pichhle {din} din me '{niche}' me ye videos sabse tez chal rahe hain (views/day ke hisaab se)."}
+
+
+@mcp.tool()
+def tag_extractor(query: str) -> dict:
+    """Competitor ke top videos ke common tags nikalo."""
+    results = youtube_search(query, 8)
+    tag_count = {}
+    for r in results[:8]:
+        d = video_jankari(r["url"])
+        for t in d.get("tags", []) or []:
+            tag_count[t.lower()] = tag_count.get(t.lower(), 0) + 1
+    common = sorted(tag_count.items(), key=lambda x: -x[1])
+    return {"query": query, "videos_checked": min(8, len(results)),
+            "common_tags": [{"tag": t, "videos_me": n} for t, n in common[:25]],
+            "summary": "Jo tag zyada videos me hai, wahi is niche ka pakka keyword hai — apne tags me pehle rakho."}
+
+
+@mcp.tool()
+def thumbnail_review(url: str) -> dict:
+    """Thumbnail check: size, brightness/contrast ka andaza, salah."""
+    data = video_jankari(url)
+    if "error" in data:
+        return data
+    thumb = data.get("thumbnail")
+    info = {"thumbnail_url": thumb, "title": data.get("title")}
+    try:
+        req = urllib.request.Request(thumb, headers={"User-Agent": "Mozilla/5.0"})
+        raw = urllib.request.urlopen(req, timeout=15).read()
+        info["file_size_kb"] = round(len(raw) / 1024)
+        # JPEG size parse (SOF marker)
+        m = re.search(rb"\xff\xc0.{3}(..)(..)", raw, re.S)
+        if m:
+            h = int.from_bytes(m.group(1), "big"); w = int.from_bytes(m.group(2), "big")
+            info["size"] = f"{w}x{h}"
+            info["size_sahi_hai"] = w >= 1280
+        info["rang_bhara_hai"] = info["file_size_kb"] > 60
+    except Exception as e:
+        info["note"] = f"Thumbnail file check nahi hua: {e}"
+    info["salah"] = ["3-4 shabd se zyada text mat rakho, mobile par padhna chahiye",
+                     "Ek bada chehra/expression click badhata hai",
+                     "Background se alag tez rang rakho (contrast)",
+                     "Title aur thumbnail ek hi baat na dohraayein"]
+    info["summary"] = "Size aur file check upar hai. Text/face ka pakka check aankh se hoga — salah follow karo."
+    return info
+
+
+@mcp.tool()
+def hashtag_pack(topic: str) -> dict:
+    """Topic ke liye hashtag pack."""
+    words = [w.lower() for w in re.findall(r"[a-zA-Z0-9]+", topic) if len(w) > 2]
+    base = ["#" + "".join(words)] if words else []
+    tags = base + ["#" + w for w in words[:5]] + ["#shorts", "#viral", "#hindi", "#trending"]
+    return {"topic": topic, "hashtags": list(dict.fromkeys(tags))[:12],
+            "summary": "Description ke aakhir me 3-5 hashtag hi rakho, zyada spam lagta hai."}
+
+
+@mcp.tool()
+def description_writer(topic: str, chapters: str = "") -> dict:
+    """Hook, CTA, chapters ke saath poori description."""
+    pack = seo_pack(topic)
+    desc = (f"{topic} — poori jankari is video me milegi, aakhir tak dekho!\n\n"
+            f"{pack['description']}\n\n")
+    if chapters:
+        desc += "Chapters:\n" + chapters + "\n\n"
+    desc += ("👉 Channel ko subscribe karo aur bell icon dabao\n"
+             "👉 Apna sawaal comment me likho, jawab milega\n\n"
+             + " ".join(pack["hashtags"][:5]))
+    return {"topic": topic, "description": desc,
+            "summary": "Pehli 2 line hook hai, beech me jankari, aakhir me CTA + hashtag. Copy karke chipka do."}
+
+
+@mcp.tool()
+def transcript_to_shorts(url: str) -> dict:
+    """Transcript se best 5 clip moments: start-end, hook line, caption."""
+    tr = video_transcript(url)
+    if "error" in tr:
+        return tr
+    segments = tr.get("segments") or []
+    if not segments:
+        return {"error": "Transcript ke hisse nahi mile, Shorts moments nahi ban sakte."}
+    scored = []
+    for i, seg in enumerate(segments):
+        text = seg.get("text", "")
+        score = len(text.split())
+        if any(w in text.lower() for w in ["kyun", "kaise", "sach", "galti", "paisa", "secret", "kabhi", "sabse"]):
+            score += 10
+        if "?" in text:
+            score += 6
+        scored.append((score, i, seg))
+    scored.sort(reverse=True)
+    clips = []
+    used = []
+    for score, i, seg in scored:
+        start = seg.get("start", 0)
+        if any(abs(start - u) < 45 for u in used):
+            continue
+        used.append(start)
+        window = [s for s in segments if start <= s.get("start", 0) < start + 40]
+        hook = window[0]["text"] if window else seg["text"]
+        clips.append({"start": _fmt_duration(int(start)), "end": _fmt_duration(int(start) + 40),
+                      "hook_line": hook[:120],
+                      "caption": hook[:60]})
+        if len(clips) >= 5:
+            break
+    return {"clips": clips, "summary": f"{len(clips)} best moments mile. Har clip 40 second ka rakho, hook line pehle 2 second me bolo."}
 
 
 if __name__ == "__main__":
