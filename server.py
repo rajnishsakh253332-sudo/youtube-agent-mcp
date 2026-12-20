@@ -117,6 +117,49 @@ def _api_search(query: str, count: int) -> list | None:
     return out
 
 
+
+def _api_channel(channel_url: str, video_count: int) -> dict | None:
+    if not YT_API_KEY:
+        return None
+    m = re.search(r"@([A-Za-z0-9_.-]+)", channel_url or "")
+    params = {"part": "snippet,statistics,contentDetails"}
+    if m:
+        params["forHandle"] = "@" + m.group(1)
+    else:
+        m2 = re.search(r"channel/([A-Za-z0-9_-]+)", channel_url or "")
+        if not m2:
+            return None
+        params["id"] = m2.group(1)
+    data = _api("channels", params)
+    if not data.get("items"):
+        return {"error": "Channel nahi mila."}
+    ch = data["items"][0]
+    uploads = ch["contentDetails"]["relatedPlaylists"]["uploads"]
+    try:
+        pl = _api("playlistItems", {"part": "snippet", "playlistId": uploads,
+                                    "maxResults": max(1, min(video_count, 30))})
+    except Exception:
+        pl = {"items": []}  # channel par public video nahi hai
+    videos = []
+    for it in pl.get("items", []):
+        sn = it.get("snippet", {})
+        vid = sn.get("resourceId", {}).get("videoId")
+        views = None
+        try:
+            v = _api("videos", {"part": "statistics", "id": vid})
+            if v.get("items"):
+                views = int(v["items"][0]["statistics"].get("viewCount") or 0)
+        except Exception:
+            pass
+        videos.append({"title": sn.get("title"), "views": views,
+                       "published": (sn.get("publishedAt") or "")[:10],
+                       "url": f"https://youtu.be/{vid}"})
+    return {"channel": ch["snippet"].get("title"),
+            "subscribers": int(ch["statistics"].get("subscriberCount") or 0) or None,
+            "total_videos": int(ch["statistics"].get("videoCount") or 0),
+            "videos": videos, "source": "YouTube Data API (official)"}
+
+
 def _err(e: Exception) -> dict:
     msg = str(e)
     if "Sign in to confirm" in msg or "bot" in msg.lower():
@@ -126,8 +169,10 @@ def _err(e: Exception) -> dict:
 
 
 def _fmt_duration(sec) -> str:
-    if not sec:
+    if sec is None:
         return "?"
+    if sec == 0:
+        return "0:00"
     sec = int(sec)
     h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
@@ -164,6 +209,12 @@ def video_jankari(url: str) -> dict:
 def channel_jankari(channel_url: str, video_count: int = 10) -> dict:
     """Channel ki jankari + uski taaza videos ki list (title, views, date).
     channel_url jaise https://www.youtube.com/@KhuliFileIndia"""
+    try:
+        api = _api_channel(channel_url, video_count)
+        if api:
+            return api
+    except Exception:
+        pass
     try:
         info = _extract(channel_url.rstrip("/") + "/videos",
                         {"extract_flat": True, "playlistend": max(1, min(video_count, 30))})
@@ -293,10 +344,23 @@ def seo_pack(topic: str, language: str = "hinglish") -> dict:
 def chapters_banao(url: str) -> dict:
     """Video ke chapters (time + heading). Agar video me chapters hain to wahi,
     nahi to duration ke hisaab se sujhav."""
+    info = None
     try:
-        info = _extract(url)
-    except Exception as e:
-        return _err(e)
+        api = _api_video(url)
+        if api and "error" not in api:
+            desc = api.get("description") or ""
+            found = re.findall(r"(?m)^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*[-–—]?\s*(.+)$", desc)
+            if len(found) >= 3:
+                return {"title": api["title"], "source": "description ke timestamps (API)",
+                        "chapters": [{"time": t, "heading": h.strip()} for t, h in found]}
+            info = {"title": api["title"], "duration": api["duration_seconds"], "chapters": []}
+    except Exception:
+        pass
+    if info is None:
+        try:
+            info = _extract(url)
+        except Exception as e:
+            return _err(e)
     ch = info.get("chapters") or []
     if ch:
         return {"title": info.get("title"), "source": "video ke apne chapters",
