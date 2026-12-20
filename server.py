@@ -196,8 +196,9 @@ def video_jankari(url: str) -> dict:
         "title": info.get("title"), "channel": info.get("uploader"),
         "channel_subscribers": info.get("channel_follower_count"),
         "views": info.get("view_count"), "likes": info.get("like_count"),
-        "duration": _fmt_duration(info.get("duration")),
+        "duration": _fmt_duration(info.get("duration")), "duration_seconds": info.get("duration"),
         "upload_date": info.get("upload_date"),
+        "description": info.get("description") or "",
         "tags": (info.get("tags") or [])[:15],
         "description_start": (info.get("description") or "")[:500],
         "thumbnail": info.get("thumbnail"),
@@ -521,10 +522,16 @@ def video_deep_analysis(url: str) -> dict:
     """Kisi bhi YouTube video URL ka poora analysis: viral kyun hua,
     title/description/tags/keywords sahi hain ya nahi, kya kami hai,
     aur sudhaar ke sujhav. Apne video ka bhi, dusre ke video ka bhi."""
-    try:
-        info = _extract(url)
-    except Exception as e:
-        return _err(e)
+    # video_jankari wala hi data function reuse (API first, bot-check nahi)
+    data = video_jankari(url)
+    if "error" in data:
+        return data
+    info = {"title": data.get("title"), "uploader": data.get("channel"),
+            "view_count": data.get("views"), "like_count": data.get("likes"),
+            "channel_follower_count": data.get("channel_subscribers"),
+            "duration": data.get("duration_seconds"),
+            "upload_date": data.get("upload_date"), "tags": data.get("tags"),
+            "description": data.get("description") or data.get("description_start") or ""}
     title = info.get("title") or ""
     views = info.get("view_count") or 0
     likes = info.get("like_count") or 0
