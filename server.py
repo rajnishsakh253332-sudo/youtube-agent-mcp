@@ -38,6 +38,85 @@ def _extract(url: str, extra: dict | None = None) -> dict:
         return ydl.extract_info(url, download=False)
 
 
+
+# ---------- YouTube Data API (official, bot-check nahi lagta) ----------
+import json as _json
+import urllib.parse
+import urllib.request
+
+YT_API_KEY = os.environ.get("YOUTUBE_API_KEY", "").strip()
+
+
+def _api(path: str, params: dict) -> dict:
+    params = dict(params, key=YT_API_KEY)
+    url = f"https://www.googleapis.com/youtube/v3/{path}?" + urllib.parse.urlencode(params)
+    with urllib.request.urlopen(url, timeout=20) as r:
+        return _json.loads(r.read().decode())
+
+
+def _video_id(url: str) -> str:
+    m = re.search(r"(?:v=|youtu\.be/|shorts/|live/)([A-Za-z0-9_-]{11})", url or "")
+    return m.group(1) if m else (url or "").strip()
+
+
+def _api_video(url: str) -> dict | None:
+    if not YT_API_KEY:
+        return None
+    vid = _video_id(url)
+    data = _api("videos", {"part": "snippet,statistics,contentDetails", "id": vid})
+    items = data.get("items") or []
+    if not items:
+        return {"error": "Video nahi mila (private ya galat link ho sakta hai)."}
+    it = items[0]
+    sn, st = it.get("snippet", {}), it.get("statistics", {})
+    subs = None
+    try:
+        ch = _api("channels", {"part": "statistics", "id": sn.get("channelId", "")})
+        if ch.get("items"):
+            subs = int(ch["items"][0]["statistics"].get("subscriberCount") or 0) or None
+    except Exception:
+        pass
+    dur_iso = it.get("contentDetails", {}).get("duration", "")
+    m = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", dur_iso)
+    dur = 0
+    if m:
+        dur = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+    return {
+        "title": sn.get("title"), "channel": sn.get("channelTitle"),
+        "channel_subscribers": subs,
+        "views": int(st.get("viewCount") or 0), "likes": int(st.get("likeCount") or 0),
+        "duration_seconds": dur, "duration": _fmt_duration(dur),
+        "upload_date": (sn.get("publishedAt") or "")[:10].replace("-", ""),
+        "tags": (sn.get("tags") or [])[:15],
+        "description": sn.get("description") or "",
+        "description_start": (sn.get("description") or "")[:500],
+        "thumbnail": (sn.get("thumbnails", {}).get("high", {}) or {}).get("url"),
+        "url": f"https://youtu.be/{vid}", "source": "YouTube Data API (official)",
+    }
+
+
+def _api_search(query: str, count: int) -> list | None:
+    if not YT_API_KEY:
+        return None
+    data = _api("search", {"part": "snippet", "q": query, "type": "video",
+                           "maxResults": max(1, min(count, 20))})
+    out = []
+    for it in data.get("items", []):
+        vid = it.get("id", {}).get("videoId")
+        sn = it.get("snippet", {})
+        views = None
+        try:
+            v = _api("videos", {"part": "statistics,contentDetails", "id": vid})
+            if v.get("items"):
+                views = int(v["items"][0]["statistics"].get("viewCount") or 0)
+        except Exception:
+            pass
+        out.append({"title": sn.get("title"), "channel": sn.get("channelTitle"),
+                    "views": views, "duration": "?",
+                    "url": f"https://youtu.be/{vid}"})
+    return out
+
+
 def _err(e: Exception) -> dict:
     msg = str(e)
     if "Sign in to confirm" in msg or "bot" in msg.lower():
@@ -58,6 +137,12 @@ def _fmt_duration(sec) -> str:
 def video_jankari(url: str) -> dict:
     """Kisi YouTube video ki poori jankari: title, channel, views, likes,
     duration, upload date, tags, description ka pehla hissa."""
+    try:
+        api = _api_video(url)
+        if api:
+            return api
+    except Exception:
+        pass
     try:
         info = _extract(url)
     except Exception as e:
@@ -103,6 +188,12 @@ def channel_jankari(channel_url: str, video_count: int = 10) -> dict:
 def youtube_search(query: str, count: int = 10) -> list:
     """YouTube par topic search karke top videos: title, channel, views.
     Competitor research ke liye best."""
+    try:
+        api = _api_search(query, count)
+        if api is not None:
+            return api
+    except Exception:
+        pass
     try:
         info = _extract(f"ytsearch{max(1, min(count, 20))}:{query}",
                         {"extract_flat": True})
